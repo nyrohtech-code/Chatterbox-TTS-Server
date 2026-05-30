@@ -1,18 +1,21 @@
-FROM docker.io/nvidia/cuda:12.8.1-runtime-ubuntu22.04
+# =============================================================================
+# Stage 1 — Builder
+# Uses the devel image which includes gcc, g++, make, and other build tools
+# needed to compile Python extension modules (e.g. praat-parselmouth, resampy).
+# =============================================================================
+FROM docker.io/nvidia/cuda:12.8.1-devel-ubuntu22.04 AS builder
 
 ARG RUNTIME=nvidia
 
-# Set environment variables
+ENV DEBIAN_FRONTEND=noninteractive
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
-ENV DEBIAN_FRONTEND=noninteractive
-# Set the Hugging Face home directory for better model caching
-ENV HF_HOME=/app/hf_cache
 
-# Install system dependencies
+# Install build-time system dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     libsndfile1 \
+    libsndfile1-dev \
     ffmpeg \
     python3 \
     python3-pip \
@@ -22,36 +25,75 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# Create a symlink for python3 to be python for convenience
-RUN ln -s /usr/bin/python3 /usr/bin/python
+# Create and activate a virtual environment so all packages land in one
+# portable directory that can be copied cleanly into the runtime stage.
+RUN python3 -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
 
-# Set up working directory
-WORKDIR /app
+# Upgrade pip inside the venv
+RUN pip install --no-cache-dir --upgrade pip
 
-# Copy requirements first to leverage Docker cache
-COPY requirements.txt .
+WORKDIR /build
+
+# Copy requirement files first to maximise layer-cache reuse
+COPY requirements.txt requirements-nvidia.txt ./
 
 # Install dependencies:
 # 1. Base requirements (CPU torch + all server deps + chatterbox deps)
 # 2. Conditionally install NVIDIA CUDA torch (overrides CPU torch)
 # 3. Chatterbox with --no-deps to prevent pip from pulling conflicting torch/onnx
-COPY requirements-nvidia.txt .
-
-RUN pip3 install --no-cache-dir --upgrade pip && \
-    pip3 install --no-cache-dir -r requirements.txt && \
+RUN pip install --no-cache-dir -r requirements.txt && \
     if [ "$RUNTIME" = "nvidia" ]; then \
-        pip3 install --no-cache-dir -r requirements-nvidia.txt; \
+        pip install --no-cache-dir -r requirements-nvidia.txt; \
     fi && \
-    pip3 install --no-cache-dir --no-deps git+https://github.com/devnen/chatterbox-v2.git@master s3tokenizer==0.3.0 onnx==1.16.0 && \
-    pip3 install --no-cache-dir "protobuf>=4.25.0"
-# Copy the rest of the application code
+    pip install --no-cache-dir --no-deps \
+        git+https://github.com/devnen/chatterbox-v2.git@master \
+        s3tokenizer==0.3.0 \
+        onnx==1.16.0 && \
+    pip install --no-cache-dir "protobuf>=4.25.0"
+
+# =============================================================================
+# Stage 2 — Runtime
+# Lean image: no build tools, no dev headers, no compiler toolchain.
+# Only the pre-built venv and the application code are copied in.
+# =============================================================================
+FROM docker.io/nvidia/cuda:12.8.1-runtime-ubuntu22.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+# Hugging Face model cache directory
+ENV HF_HOME=/app/hf_cache
+# Use the venv from the builder stage for all python/pip invocations
+ENV PATH="/opt/venv/bin:$PATH"
+ENV VIRTUAL_ENV="/opt/venv"
+
+# Install only runtime system libraries (no build-essential, no *-dev, no git)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libsndfile1 \
+    ffmpeg \
+    python3 \
+    python3-distutils \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# Convenience symlink so scripts can call `python` as well as `python3`
+RUN ln -s /usr/bin/python3 /usr/bin/python
+
+# Copy the fully-built virtual environment from the builder stage
+COPY --from=builder /opt/venv /opt/venv
+
+# Set up the application working directory
+WORKDIR /app
+
+# Copy application source code
 COPY . .
 
-# Create required directories for the application (fixed syntax error)
+# Create runtime directories expected by the application
 RUN mkdir -p model_cache reference_audio outputs voices logs hf_cache
 
-# Expose the port the application will run on
+# Expose the port the application listens on
 EXPOSE 8004
 
-# Command to run the application
+# Start the server
 CMD ["python3", "server.py"]
